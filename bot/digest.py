@@ -9,5 +9,5 @@ def build_digest(entries: list[tuple[str, str]]) -> str | None:
     blocks = []
     for name, texts in by_person.items():
         body = "\n".join(texts)
-        blocks.append(f"*{name}*\n{body}")
+        blocks.append(f"{name}\n{body}")
     return "\n\n".join(blocks)

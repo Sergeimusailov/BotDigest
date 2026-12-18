@@ -1,7 +1,8 @@
 import logging
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, EVENT_JOB_MISSED
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -11,6 +12,22 @@ from . import config, db
 from .digest import build_digest
 
 logger = logging.getLogger(__name__)
+
+
+def _split_message(text: str, limit: int = 4000) -> list[str]:
+    """Split a long digest, preferring line boundaries, below Telegram's limit."""
+    parts = []
+
+    while len(text) > limit:
+        split_at = text.rfind("\n", 0, limit)
+        if split_at < limit // 2:
+            split_at = limit
+
+        parts.append(text[:split_at])
+        text = text[split_at:].lstrip("\n")
+
+    parts.append(text)
+    return parts
 
 
 async def _write_news_keyboard(bot: Bot) -> InlineKeyboardMarkup:
@@ -53,14 +70,19 @@ async def send_digest(bot: Bot) -> None:
         await bot.send_message(config.CHAT_ID, "На этой неделе никто не поделился новостями 🤷")
     else:
         message = f"📰 Дайджест недели\n\n{text}"
-        try:
-            await bot.send_message(config.CHAT_ID, message, parse_mode="Markdown")
-        except TelegramBadRequest:
-            logger.warning("Digest markdown failed to parse, sending as plain text")
-            await bot.send_message(config.CHAT_ID, message)
+        for part in _split_message(message):
+            await bot.send_message(config.CHAT_ID, part)
 
     db.clear_entries()
     logger.info("send_digest sent")
+
+
+async def _send_pending_digest(bot: Bot) -> None:
+    """Send the recovery digest only if news survived the deployment."""
+    if not db.get_all_entries():
+        logger.info("One-off recovery digest skipped: no pending entries")
+        return
+    await send_digest(bot)
 
 
 def _log_job_event(event) -> None:
@@ -94,6 +116,18 @@ def setup_scheduler(bot: Bot) -> AsyncIOScheduler:
         args=[bot],
         id="send_digest",
     )
+
+    # One-off recovery for today's failed digest. On later dates this job is not created.
+    now = datetime.now(ZoneInfo(config.TIMEZONE))
+    recovery_run_at = now + timedelta(minutes=2)
+    if now.date() == date(2026, 12, 18) and recovery_run_at.date() == now.date():
+        scheduler.add_job(
+            _send_pending_digest,
+            trigger="date",
+            run_date=recovery_run_at,
+            args=[bot],
+            id="send_digest_2026_12_18_after_deploy",
+        )
 
     scheduler.add_listener(
         _log_job_event, EVENT_JOB_ERROR | EVENT_JOB_MISSED | EVENT_JOB_EXECUTED
